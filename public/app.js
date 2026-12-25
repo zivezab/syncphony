@@ -1,4 +1,6 @@
 import { planPlayback, transportPosition } from './timing.js';
+import { createConcertLight } from './concert-light.js';
+import { createStudio, channelBalanceFactor } from './studio.js';
 const $=id=>document.getElementById(id);
 const qs=new URLSearchParams(location.search);
 const fmt=s=>{s=Math.max(0,Math.floor(s||0));return Math.floor(s/60)+':'+String(s%60).padStart(2,'0')};
@@ -20,13 +22,15 @@ async function api(url,config={}){
 }
 const post=(url,data)=>api(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});
 const action=(op,values={})=>post(roomApi('action'),{op,...values}).catch(e=>say(e.message));
+const concert=createConcertLight(values=>action('light',values));
+const studio=createStudio({command:(op,values={})=>post(roomApi('action'),{op,...values}),signal:values=>post(roomApi('signal'),values),sendAudio:(bytes,version)=>api(roomApi('pa-audio'),{method:'POST',headers:{'Content-Type':'application/octet-stream','X-PA-Version':String(version)},body:bytes}),clock:serverNow,toast:say});
 function node(tag,className,text){const n=document.createElement(tag);if(className)n.className=className;if(text!==undefined)n.textContent=text;return n}
 function control(text,fn,disabled=false){const b=node('button','secondary',text);b.disabled=disabled;b.addEventListener('click',fn);return b}
 function slider(value,fn){const input=node('input');input.type='range';input.min=0;input.max=1;input.step=.02;input.value=value;input.addEventListener('change',()=>fn(Number(input.value)));return input}
 function syncStatus(){
  $('nav-status').textContent=online?'● CONNECTED':'◌ RECONNECTING';
  $('nav-status').classList.toggle('is-ready',online);
- if(!online&&me)stopAudio();
+ if(!online&&me)stopAudio();if(state&&me)studio.sync(state,me,online);
 }
 function getStored(code){try{return JSON.parse(sessionStorage.getItem('syncphony:'+code)||'null')}catch{return null}}
 function persist(){try{sessionStorage.setItem('syncphony:'+me.code,JSON.stringify(me))}catch{}}
@@ -64,12 +68,14 @@ function openRoom(s){
 function connect(){
  events?.close();events=new EventSource(roomApi('events')+'?token='+encodeURIComponent(me.token));
  events.onopen=()=>{online=true;syncStatus();synchronize();if(enabled&&me.role==='speaker')prepare()};
+ events.addEventListener('signal',e=>{try{studio.receive(JSON.parse(e.data))}catch(err){console.error(err)}});
+ events.addEventListener('pa-audio',e=>{try{studio.receiveRelay(JSON.parse(e.data))}catch(err){console.error(err)}});
  events.onmessage=e=>{try{online=true;accept(JSON.parse(e.data));syncStatus()}catch(err){console.error(err)}};
  events.onerror=()=>{online=false;syncStatus();if(me) $('speaker-status').textContent='RECONNECTING'};
 }
 function accept(s){
  if(state&&s.revision<state.revision)return;
- const old=member()?.assignment;state=s;
+ const old=member()?.assignment;state=s;concert.sync(state,me.role==='conductor');studio.sync(state,me,online);
  if(me.role==='conductor')renderHost();else{
   renderSpeaker();
   if(old!==member()?.assignment||bufferPart!==currentPart()?.id)prepare();
@@ -79,12 +85,12 @@ function accept(s){
 function renderHost(){
  const {parts,members,transport}=state;
  const speakers=members.filter(m=>m.role==='speaker'),connected=speakers.filter(m=>m.connected),ready=connected.filter(m=>m.ready);
- const covered=new Set(ready.map(m=>m.assignment).filter(Boolean));
+ const covered=new Set(ready.map(m=>m.assignment).filter(Boolean));const required=state.routing?.mode==='unison'?(parts.length?1:0):parts.length;
  $('ready-count').textContent=ready.length+'/'+connected.length;
  $('ready-bar').style.width=(connected.length?ready.length/connected.length*100:0)+'%';
- $('covered').textContent=covered.size+'/'+parts.length;$('connected-count').textContent=connected.length;
- $('readiness-help').textContent=!connected.length?'Share the room invite and have each device join.':covered.size<parts.length?'Some parts have no ready speaker yet. Invite more devices or reassign parts.':'All sections have a ready speaker.';
- $('play').disabled=importing||!online||transport.playing||!ready.length||!parts.length;
+ $('covered').textContent=covered.size+'/'+required;$('connected-count').textContent=connected.length;
+ $('readiness-help').textContent=!connected.length?'Share the room invite and have each device join.':covered.size<required?'Some parts have no ready speaker yet. Invite more devices or reassign parts.':'All sections have a ready speaker.';
+ $('play').disabled=importing||!online||state.pa?.active||transport.playing||!ready.length||!parts.length;
  $('pause').disabled=!transport.playing;$('stop').disabled=!transport.playing&&transport.position===0;
  $('seek').max=state.duration;$('master').value=state.master;$('master-out').textContent=Math.round(state.master*100)+'%';$('bpm').value=state.bpm;
  $('add-parts').disabled=$('add-midi').disabled=importing||transport.playing||parts.filter(p=>!p.demo).length>=8;$('rehearsal').disabled=importing||transport.playing||state.mode==='rehearsal';$('auto-assign').disabled=transport.playing||!speakers.length;
@@ -102,8 +108,8 @@ function renderHost(){
  $('parts').replaceChildren(pfrag);
  const frag=document.createDocumentFragment();
  for(const m of speakers){
-  const row=node('div','speaker-row'),name=node('div');name.append(node('strong','',m.name),node('small','',m.connected?(m.latency===undefined?'Connected':Math.round(m.latency)+' ms RTT'):'Disconnected'));
-  const select=node('select');select.setAttribute('aria-label','Assign part to '+m.name);select.add(new Option('Unassigned',''));for(const p of parts)select.add(new Option(p.name,p.id));select.value=m.assignment||'';select.disabled=state.transport.playing;select.onchange=()=>action('speaker',{id:m.id,assignment:select.value||null});
+  const row=node('div','speaker-row'),name=node('div');name.append(node('strong','',m.name),node('small','',m.connected?(m.latency===undefined?'Connected':Math.round(m.latency)+' ms RTT')+' · Local '+Math.round((m.localVolume??1)*100)+'%':'Disconnected'));
+  const select=node('select');select.setAttribute('aria-label','Assign part to '+m.name);select.add(new Option('Unassigned',''));for(const p of parts)select.add(new Option(p.name,p.id));select.value=m.assignment||'';select.disabled=state.transport.playing||state.pa?.active||state.routing?.mode==='unison';select.onchange=()=>action('speaker',{id:m.id,assignment:select.value||null});
   const status=node('span','tag '+(m.connected&&m.ready?'is-ready':''),m.connected?(m.ready?'READY':'NOT READY'):'OFFLINE');
   const vol=slider(m.volume,value=>action('speaker',{id:m.id,volume:value}));vol.setAttribute('aria-label','Volume for '+m.name);row.append(name,select,status,vol);frag.append(row)
  }
@@ -125,7 +131,7 @@ function getAC(){if(!ac){const AudioContext=window.AudioContext||window.webkitAu
 $('enable').onclick=async()=>{
  try{const p=currentPart();if(!p){say('Wait for your part assignment.');return}
   const ctx=getAC();await ctx.resume();if(ctx.state!=='running'&&!p.demo)throw Error('Tap Enable playback again to unlock audio.');
-  enabled=true;await synchronize();await prepare();
+  enabled=true;await action('localVolume',{value:localVolume});await synchronize();await prepare();
  }catch(e){enabled=false;say('Unable to enable playback: '+e.message);renderSpeaker()}
 };
 async function prepare(){
@@ -173,13 +179,15 @@ function clamp(v,l,h){return Math.min(h,Math.max(l,v))}
 function setGain(){
  if(!gain||!ac)return;
  const p=currentPart(),m=member();
- const value=p&&!p.muted?state.master*p.volume*(m?.volume??1)*localVolume:0;
+ const factor=p&&state.balance?channelBalanceFactor(state.members,p.id,m?.id,localVolume):1;
+ const value=p&&!p.muted?state.master*p.volume*(m?.volume??1)*localVolume*factor:0;
  gain.gain.setTargetAtTime(clamp(value,0,1),ac.currentTime,.04);
 }
 function applyTransport(force=false){
  if(!state||!me||me.role!=='speaker')return;
  setGain();
  const t=state.transport,p=currentPart();
+ if(state.pa?.active){stopAudio();return}
  if(!p||p.demo||!buffer||bufferPart!==p.id||!enabled||!online||!ac||ac.state!=='running'){stopAudio();return}
  const key=t.version+':'+p.id+':'+trim;
  if(!t.playing){
@@ -195,20 +203,23 @@ function applyTransport(force=false){
  next.onended=()=>{if(source===next)source=null};
 }
 $('local-volume').oninput=()=>{localVolume=Number($('local-volume').value);setGain()};
+$('local-volume').onchange=()=>action('localVolume',{value:localVolume});
 $('trim').oninput=()=>{$('trim-value').textContent=$('trim').value+' ms'};
 $('trim').onchange=()=>{trim=Number($('trim').value);applyTransport(true)};
 function drawClock(){
  if(state&&me){
   const t=state.transport,n=serverNow();
   const pos=transportPosition(t,n,state.duration),running=t.playing&&n>=t.at,remaining=Math.max(0,t.at-n);
-  const label=t.playing?(running?'PLAYING':'STARTING'):t.position?'PAUSED':'STOPPED';
+  const label=state.pa?.active?'LIVE PA':t.playing?(running?'PLAYING':'STARTING'):t.position?'PAUSED':'STOPPED';
+  studio.draw(pos,running);
+  concert.draw({state,host:me.role==='conductor',position:pos,serverNow:n,ready:enabled&&!!member()?.ready&&bufferPart===currentPart()?.id,connected:online,partColor:currentPart()?.color,partName:currentPart()?.name,clock:fmt(pos)});
   if(me.role==='conductor'){
    $('clock').textContent=fmt(pos);$('total').textContent='/ '+fmt(state.duration);
    $('transport-badge').textContent=label;$('transport-badge').classList.toggle('is-ready',running);
    $('countdown').textContent=t.playing&&remaining>0?Math.ceil(remaining/1000)+'…':'';
    $('progress').style.width=100*pos/state.duration+'%';
    if(document.activeElement!==$('seek'))$('seek').value=pos;
-   $('play').disabled=importing||!online||t.playing||!state.members.some(m=>m.role==='speaker'&&m.connected&&m.ready&&m.assignment);
+   $('play').disabled=importing||!online||state.pa?.active||t.playing||!state.members.some(m=>m.role==='speaker'&&m.connected&&m.ready&&m.assignment);
   }else{
    $('speaker-clock').textContent=fmt(pos);$('speaker-countdown').textContent=t.playing?(remaining>0?'Starting in '+Math.ceil(remaining/1000)+'…':'Playing with the orchestra'):'Waiting for conductor';
    $('speaker-progress').style.width=100*pos/state.duration+'%';
@@ -318,8 +329,8 @@ $('copy').onclick=async()=>{
  try{await navigator.clipboard.writeText(link);say('Invite copied. Share it with your orchestra.')}
  catch{window.prompt('Copy this invite URL:',link)}
 };
-$('leave').onclick=()=>{events?.close();stopAudio();try{sessionStorage.removeItem('syncphony:'+me.code)}catch{}location.assign('/')};
-window.addEventListener('pagehide',()=>{events?.close();stopAudio()});
+$('leave').onclick=()=>{events?.close();stopAudio();studio.shutdown();try{sessionStorage.removeItem('syncphony:'+me.code)}catch{}location.assign('/')};
+window.addEventListener('pagehide',()=>{events?.close();stopAudio();studio.shutdown()});
 document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible'&&enabled){synchronize();applyTransport(true)}});
 const saved=qs.get('room')&&getStored(qs.get('room').toUpperCase());
 if(saved){me=saved;api(roomApi('state')).then(openRoom).catch(()=>{me=null;say('Previous session expired; join the room again.')})}
