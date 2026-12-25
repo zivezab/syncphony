@@ -3,6 +3,7 @@ const $=id=>document.getElementById(id);
 const qs=new URLSearchParams(location.search);
 const fmt=s=>{s=Math.max(0,Math.floor(s||0));return Math.floor(s/60)+':'+String(s%60).padStart(2,'0')};
 let me=null,state=null,events=null,online=false,offset=0,rtt=0,syncing=false,clockSamples=[],toastTimer;
+let importing=false;
 let ac=null,gain=null,source=null,buffer=null,bufferPart=null,loading=0,enabled=false,trim=0,localVolume=1,scheduledKey='',scheduledAt=0,scheduledPosition=0,scheduledContext=0,silent=false;
 const epoch=()=>performance.timeOrigin+performance.now();
 const serverNow=()=>epoch()+offset;
@@ -83,19 +84,19 @@ function renderHost(){
  $('ready-bar').style.width=(connected.length?ready.length/connected.length*100:0)+'%';
  $('covered').textContent=covered.size+'/'+parts.length;$('connected-count').textContent=connected.length;
  $('readiness-help').textContent=!connected.length?'Share the room invite and have each device join.':covered.size<parts.length?'Some parts have no ready speaker yet. Invite more devices or reassign parts.':'All sections have a ready speaker.';
- $('play').disabled=!online||transport.playing||!ready.length||!parts.length;
+ $('play').disabled=importing||!online||transport.playing||!ready.length||!parts.length;
  $('pause').disabled=!transport.playing;$('stop').disabled=!transport.playing&&transport.position===0;
  $('seek').max=state.duration;$('master').value=state.master;$('master-out').textContent=Math.round(state.master*100)+'%';$('bpm').value=state.bpm;
- $('add-parts').disabled=transport.playing||parts.filter(p=>!p.demo).length>=8;$('rehearsal').disabled=transport.playing||state.mode==='rehearsal';$('auto-assign').disabled=transport.playing||!speakers.length;
- $('parts-help').textContent=state.mode==='rehearsal'?'Silent rehearsal: four visual instrument sections. To hear a performance, upload time-aligned instrument stems that you have permission to share.':'Uploaded stems are aligned at 0:00. Only assigned speakers receive their part. Raise or mute each instrument here.';
+ $('add-parts').disabled=$('add-midi').disabled=importing||transport.playing||parts.filter(p=>!p.demo).length>=8;$('rehearsal').disabled=importing||transport.playing||state.mode==='rehearsal';$('auto-assign').disabled=transport.playing||!speakers.length;
+ $('parts-help').textContent=state.mode==='rehearsal'?'Silent rehearsal. Import a MIDI file to divide its instrument channels automatically, or upload time-aligned audio/choir parts (MP3, WAV, M4A, MP4 audio).':'All parts start at 0:00. Only assigned speakers receive their part. For a cappella, upload separate Soprano, Alto, Tenor and Bass recordings.';
  const pfrag=document.createDocumentFragment();
  parts.forEach((p,i)=>{
   const card=node('div','part'),head=node('div','part-head'),icon=node('span','part-icon',icons[i%icons.length]);icon.style.background=p.color;
-  const info=node('div');info.append(node('strong','',p.name),node('div','sub',speakers.filter(m=>m.assignment===p.id&&m.connected).length+' speakers · '+(p.demo?'visual only':fmt(p.duration))));
+  const info=node('div');info.append(node('strong','',p.name),node('div','sub',speakers.filter(m=>m.assignment===p.id&&m.connected).length+' speakers · '+(p.demo?'visual only':(p.format==='midi'?'MIDI · ':'')+fmt(p.duration))));
   head.append(icon,info);card.append(head);
   const label=node('label','','Mix');label.append(slider(p.volume,value=>action('part',{id:p.id,volume:value})));card.append(label);
   const b=node('div','part-buttons');b.append(control(p.muted?'Unmute':'Mute',()=>action('part',{id:p.id,muted:!p.muted})));
-  if(!p.demo)b.append(control('Remove',()=>{if(confirm('Remove this stem from the room?'))action('remove',{id:p.id})},transport.playing));
+  if(!p.demo)b.append(control('Remove',()=>{if(confirm('Remove this music part from the room?'))action('remove',{id:p.id})},transport.playing));
   card.append(b);pfrag.append(card)
  });
  $('parts').replaceChildren(pfrag);
@@ -115,7 +116,7 @@ function renderSpeaker(){
  $('orb-icon').textContent=p?icons[state.parts.indexOf(p)%icons.length]:'♫';
  $('speaker-status').textContent=!online?'RECONNECTING':m?.ready?'READY':enabled?'PREPARING':'NOT READY';
  $('speaker-status').classList.toggle('is-ready',!!(online&&m?.ready));
- $('speaker-instructions').textContent=p?.demo?'Silent rehearsal. Watch the conductor’s shared timeline. Upload real instrument stems from the conductor screen for audio.':p?'Only your assigned instrument will play. Keep this tab open.':'Wait for the conductor to assign a part.';
+ $('speaker-instructions').textContent=p?.demo?'Silent rehearsal. Watch the conductor’s shared timeline. Upload real instrument stems from the conductor screen for audio.':p?'Only your assigned part will play. Keep this tab open.':'Wait for the conductor to assign a part.';
  $('enable').textContent=enabled?'Playback enabled':'Enable playback';
  $('enable').disabled=enabled&&!!m?.ready;
  $('enable').hidden=enabled&&!!m?.ready;
@@ -144,7 +145,15 @@ async function prepare(){
    if(ctx.state!=='running')throw Error('Tap Enable playback again to unlock audio.');
    const resp=await fetch(roomApi('audio/'+p.id),{headers:{Authorization:'Bearer '+me.token},cache:'no-store'});
    if(!resp.ok)throw Error('Unable to load your assigned stem.');
-   const decoded=await ctx.decodeAudioData(await resp.arrayBuffer());
+   const bytes=await resp.arrayBuffer();
+   let decoded;
+   if(p.format==='midi'||resp.headers.get('Content-Type')?.includes('audio/midi')){
+    const {renderMidi}=await import('./midi-render.js');
+    decoded=await renderMidi(ctx,bytes,p.duration,()=>request===loading&&currentPart()?.id===p.id&&online,percent=>{
+     if(request===loading)$('speaker-status').textContent='PREPARING MIDI '+percent+'%';
+    });
+    if(!decoded)return;
+   }else decoded=await ctx.decodeAudioData(bytes);
    if(request!==loading||currentPart()?.id!==p.id)return;
    buffer=decoded;
   }
@@ -199,7 +208,7 @@ function drawClock(){
    $('countdown').textContent=t.playing&&remaining>0?Math.ceil(remaining/1000)+'…':'';
    $('progress').style.width=100*pos/state.duration+'%';
    if(document.activeElement!==$('seek'))$('seek').value=pos;
-   $('play').disabled=!online||t.playing||!state.members.some(m=>m.role==='speaker'&&m.connected&&m.ready&&m.assignment);
+   $('play').disabled=importing||!online||t.playing||!state.members.some(m=>m.role==='speaker'&&m.connected&&m.ready&&m.assignment);
   }else{
    $('speaker-clock').textContent=fmt(pos);$('speaker-countdown').textContent=t.playing?(remaining>0?'Starting in '+Math.ceil(remaining/1000)+'…':'Playing with the orchestra'):'Waiting for conductor';
    $('speaker-progress').style.width=100*pos/state.duration+'%';
@@ -224,22 +233,85 @@ $('master').oninput=()=>$('master-out').textContent=Math.round(Number($('master'
 $('master').onchange=()=>action('master',{value:Number($('master').value)});
 $('bpm').onchange=()=>action('bpm',{value:Number($('bpm').value)});
 $('auto-assign').onclick=()=>action('autoAssign');
-$('rehearsal').onclick=()=>{if(state.mode==='rehearsal'||confirm('Return to silent rehearsal and remove uploaded stems from this room?'))action('rehearsal')};
+$('rehearsal').onclick=()=>{if(state.mode==='rehearsal'||confirm('Return to silent rehearsal and remove uploaded music from this room?'))action('rehearsal')};
+const MB=1024*1024;
+function importStatus(message){
+ $('import-progress').textContent=message||'';$('import-progress').hidden=!message;
+}
+function importingNow(value){importing=value;if(state)renderHost()}
+function allowedFile(file){return /\.(mp3|wav|m4a|aac|ogg|flac|webm|mp4)$/i.test(file.name)||file.type.startsWith('audio/')}
+function displayName(file){return file.name.replace(/\.[^.]+$/,'').replace(/[_-]+/g,' ')}
+function choirName(file){
+ const name=displayName(file),lower=name.toLowerCase();
+ for(const voice of ['Mezzo soprano','Backing vocals','Soprano','Alto','Tenor','Bass','Baritone','Lead','Beatbox'])if(new RegExp('\\b'+voice.toLowerCase()+'\\b').test(lower))return voice;
+ return name.slice(0,32);
+}
+function pickLabels(files){
+ return new Promise(resolve=>{
+  const dialog=node('dialog','qr-invite-dialog');dialog.style.textAlign='left';
+  dialog.append(node('h2','','Name your parts'),node('p','','For a cappella, use one recording per voice (Soprano, Alto, Tenor, Bass). All recordings must begin at the same point.'));
+  const labels=files.map(file=>{
+   const row=node('label');row.style.display='block';row.style.margin='12px 0';row.append(node('span','fine',file.name));
+   const input=node('input');input.type='text';input.maxLength=32;input.value=choirName(file);input.style.cssText='width:100%;padding:9px;border:1px solid #494367;border-radius:9px;background:#10101f;color:white';row.append(input);dialog.append(row);return input;
+  });
+  dialog.append(node('p','fine','Upload only recordings you own or have permission to share. A mixed song stays one part; no automatic source separation is performed.'));
+  const buttons=node('div','qr-dialog-actions');buttons.style.marginTop='18px';const cancel=control('Cancel',()=>dialog.close());const upload=node('button','primary','Upload parts');
+  let answer=null;upload.onclick=()=>{answer=labels.map((input,i)=>input.value.trim()||displayName(files[i]));dialog.close()};
+  buttons.append(cancel,upload);dialog.append(buttons);document.body.append(dialog);
+  dialog.addEventListener('close',()=>{dialog.remove();resolve(answer)},{once:true});dialog.showModal();
+ });
+}
+function wavFromAudio(audio){
+ const maxFrames=Math.floor((12*MB-44)/2);
+ const rate=Math.min(44100,Math.floor(maxFrames/audio.duration));
+ if(rate<16000)throw Error('Extracted audio is too long for the 12 MiB room limit. Convert to MP3 or trim the clip.');
+ const frames=Math.floor(audio.duration*rate);
+ // Downsample through the browser audio renderer, preserving timing and using existing uploaded audio only.
+ const C=window.OfflineAudioContext||window.webkitOfflineAudioContext;
+ if(!C)throw Error('This browser cannot extract audio. Convert the video to MP3 first.');
+ const offline=new C(1,frames,rate);const src=offline.createBufferSource();src.buffer=audio;src.connect(offline.destination);src.start(0);
+ return offline.startRendering().then(out=>{
+  const samples=out.getChannelData(0),data=new ArrayBuffer(44+samples.length*2),v=new DataView(data);
+  const str=(offset,text)=>[...text].forEach((c,i)=>v.setUint8(offset+i,c.charCodeAt(0)));
+  str(0,'RIFF');v.setUint32(4,data.byteLength-8,true);str(8,'WAVE');str(12,'fmt ');v.setUint32(16,16,true);v.setUint16(20,1,true);v.setUint16(22,1,true);v.setUint32(24,rate,true);v.setUint32(28,rate*2,true);v.setUint16(32,2,true);v.setUint16(34,16,true);str(36,'data');v.setUint32(40,samples.length*2,true);
+  for(let i=0;i<samples.length;i++){const a=Math.max(-1,Math.min(1,samples[i]));v.setInt16(44+i*2,a<0?a*32768:a*32767,true)}
+  return new Blob([data],{type:'audio/wav'});
+ });
+}
 $('add-parts').onclick=()=>$('files').click();
 $('files').onchange=async()=>{
- const files=[...$('files').files];$('files').value='';if(!files.length)return;
- if(!confirm('Only upload instrument stems you own or have permission to share with this orchestra. Continue?'))return;
- $('add-parts').disabled=true;
- for(const file of files){
-  try{
-   if(file.size>12*1024*1024)throw Error(file.name+' is over 12 MB.');
+ const files=[...$('files').files];$('files').value='';if(!files.length||importing)return;
+ if(files.length>8-state.parts.filter(p=>!p.demo).length){say('Too many parts. The room supports up to eight.');return}
+ const names=await pickLabels(files);if(!names)return;
+ importingNow(true);
+ try{
+  for(let i=0;i<files.length;i++){
+   const file=files[i],video=/\.mp4$/i.test(file.name)||file.type==='video/mp4';
+   if(!allowedFile(file))throw Error('Unsupported file: '+file.name);
+   if(file.size>(video?64:12)*MB)throw Error(file.name+' is over '+(video?'64':'12')+' MiB.');
+   importStatus('Preparing '+(i+1)+'/'+files.length+': '+file.name);
    const C=window.AudioContext||window.webkitAudioContext;const context=new C();
-   let decoded;try{decoded=await context.decodeAudioData(await file.arrayBuffer())}finally{await context.close()}
-   const name=file.name.replace(/\.[^.]+$/,'');
-   await api(roomApi('upload'),{method:'POST',headers:{'Content-Type':file.type||'application/octet-stream','X-Duration':String(decoded.duration),'X-Name':encodeURIComponent(name)},body:file});
-  }catch(e){say(file.name+': '+e.message);break}
- }
- if(state)renderHost();
+   let decoded;try{decoded=await context.decodeAudioData(await file.arrayBuffer())}catch{throw Error('Cannot decode '+file.name+'. For MP4, use a video with AAC audio or convert to WAV/MP3 first.')}finally{await context.close()}
+   if(!Number.isFinite(decoded.duration)||decoded.duration<.05||decoded.duration>600)throw Error('Each part must be between 0.05 seconds and 10 minutes.');
+   const blob=video?await wavFromAudio(decoded):file;
+   if(blob.size>12*MB)throw Error('Audio exceeds the 12 MiB part limit.');
+   const mime=video?'audio/wav':['audio/wav','audio/x-wav','audio/wave','audio/mpeg','audio/mp4','audio/aac','audio/ogg','audio/webm','audio/flac','audio/x-flac'].includes(file.type)?file.type:'application/octet-stream';
+   importStatus('Uploading '+(i+1)+'/'+files.length+': '+names[i]);
+   await api(roomApi('upload'),{method:'POST',headers:{'Content-Type':mime,'X-Duration':String(decoded.duration),'X-Name':encodeURIComponent(names[i])},body:blob});
+  }
+  say('Music parts uploaded and automatically assigned.');
+ }catch(e){say(e.message)}finally{importingNow(false);importStatus('')}
+};
+$('add-midi').onclick=()=>$('midi-file').click();
+$('midi-file').onchange=async()=>{
+ const file=$('midi-file').files[0];$('midi-file').value='';if(!file||importing)return;
+ if(file.size>MB){say('MIDI must be under 1 MiB.');return}
+ if(!confirm('Import this MIDI arrangement? Only upload music you own or have permission to share. Instruments are divided by MIDI channel and rendered on the assigned devices.'))return;
+ importingNow(true);importStatus('Importing and distributing MIDI instruments…');
+ try{
+  const result=await api(roomApi('upload-midi'),{method:'POST',headers:{'Content-Type':'audio/midi'},body:file});
+  say('Imported '+result.parts.length+' MIDI parts. Speakers prepare their instrument sounds locally.');
+ }catch(e){say(e.message)}finally{importingNow(false);importStatus('')}
 };
 $('copy').onclick=async()=>{
  const link=location.origin+'/?room='+me.code;
