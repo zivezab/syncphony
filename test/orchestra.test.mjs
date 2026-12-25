@@ -80,3 +80,41 @@ test('paused and future transports hold position and do not exceed track duratio
  assert.equal(transportPosition({at:12000,position:6,playing:true},11000),6);
  assert.equal(transportPosition({at:10000,position:10,playing:true},90000,12),12);
 });
+
+test('MIDI upload automatically distributes channels with original timing and restricted access',async()=>{
+ const c=(await post('/api/rooms',{name:'MIDI host'})).data;
+ const a=(await post(root(c.code)+'/join',{name:'Speaker A'})).data;
+ const b=(await post(root(c.code)+'/join',{name:'Speaker B'})).data;
+ // Two isolated simultaneous test notes (no melody, song, or audio rendering).
+ // Type 0, 96 PPQ, channel 1 and 2, tempo 500000, note-off after 96 ticks.
+ const events=Buffer.from([0,255,81,3,7,161,32,0,192,0,0,193,40,0,144,60,1,0,145,60,1,96,128,60,0,0,129,60,0,0,255,47,0]);
+ const header=Buffer.from([77,84,104,100,0,0,0,6,0,0,0,1,0,96,77,84,114,107,0,0,0,events.length]);
+ const bytes=Buffer.concat([header,events]);
+ const upload=token=>fetch(base+root(c.code)+'/upload-midi',{method:'POST',headers:{Authorization:'Bearer '+token,'Content-Type':'audio/midi'},body:bytes});
+ assert.equal((await upload(a.token)).status,403);
+ const resp=await upload(c.token);assert.equal(resp.status,201);
+ const {parts}=await resp.json();assert.equal(parts.length,2);
+ assert.ok(parts.every(p=>p.format==='midi'&&p.duration===1.5));
+ assert.match(parts[0].name,/Piano/);assert.match(parts[1].name,/Strings/);
+ const s=await (await get(c.code,'state',c.token)).json();
+ assert.equal(s.parts.length,2);
+ assert.equal(s.members.find(m=>m.id===a.id).assignment,parts[0].id);
+ assert.equal(s.members.find(m=>m.id===b.id).assignment,parts[1].id);
+ const reply=await get(c.code,'audio/'+parts[0].id,a.token);
+ assert.equal(reply.status,200);assert.equal(reply.headers.get('content-type'),'audio/midi');
+ const delivered=Buffer.from(await reply.arrayBuffer());
+ assert.ok(delivered.includes(Buffer.from([144,60,1])));
+ assert.ok(!delivered.includes(Buffer.from([145,60,1])));
+ assert.ok(delivered.includes(Buffer.from([96,128,60,0])));
+ assert.equal((await get(c.code,'audio/'+parts[1].id,a.token)).status,403);
+ const bad=await fetch(base+root(c.code)+'/upload-midi',{method:'POST',headers:{Authorization:'Bearer '+c.token,'Content-Type':'audio/midi'},body:'not MIDI'});
+ assert.equal(bad.status,400);
+ assert.equal((await (await get(c.code,'state',c.token)).json()).parts.length,2);
+});
+
+test('MIDI soundbank and renderer are served, including WASM policy',async()=>{
+ for(const f of ['/midi-render.js','/fluidsynth.js','/js-synthesizer.js','/TimGM6mb.sf2','/MIDI-LICENSES.txt']){
+  const r=await fetch(base+f);assert.equal(r.status,200);assert.ok((await r.arrayBuffer()).byteLength>0);
+  assert.match(r.headers.get('content-security-policy'),/wasm-unsafe-eval/);
+ }
+});
