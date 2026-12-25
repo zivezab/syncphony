@@ -16,7 +16,11 @@ For other devices on the same Wi-Fi, open http://<your-computer-LAN-IP>:3000, cr
 
 1. The person who creates a new room is the conductor. Anyone joining that room becomes a speaker. Each room has its own invitation code.
 2. The starting mode is a **silent visual rehearsal**: Strings, Brass, Keys, Percussion. This mode is intentionally silent and tests timing and assignment.
-3. To use real music, the conductor uploads up to 8 individual audio stems that they own or are authorized to share. Export each stem at the same start time (including leading silence). The conductor should upload the sections from a single aligned arrangement, not unrelated recordings. No bundled music, generation, source fetching, or reconstruction is included.
+3. Import an existing authorized arrangement in one of these ways:
+   - **Audio or a cappella:** upload up to eight separate MP3, WAV, M4A, FLAC, Ogg or browser-decodable audio recordings. Name choir parts Soprano, Alto, Tenor, Bass, etc. Every file should start at the same point, including any leading silence.
+   - **MIDI:** select a Standard MIDI File (.mid/.midi, format 0/1, PPQ timing, up to 1 MiB). Active MIDI channels are distributed as independent parts, preserving existing events and tempo changes. If more channels are present than available slots, remaining channels are grouped into one part rather than discarded. Each speaker renders its assigned MIDI using a bundled General MIDI soundfont locally before becoming Ready (approximately 6 MiB first-time soundbank download). Instrument sound may differ from the original hardware, soundbank or DAW.
+   - **MP4:** the conductor's browser attempts to decode video audio and extract a mono WAV. The video itself is never uploaded. MP4 decoding depends on browser/codec support; if it fails, convert your authorized MP4 to MP3/WAV first. This does not separate instruments.
+   - One mixed song is one part, not individually separated instruments or voices. Upload aligned stems or an existing multichannel MIDI for an orchestral distribution. No bundled songs, source fetching, automatic music composition or source separation are included.
 4. Automatically distribute the parts with **Auto-assign parts**. The conductor can manually assign a phone, mute individual sections, adjust master/part/device volume and set visual beat BPM. More devices than parts repeat a section. With fewer devices than parts, uncovered sections remain silent and the conductor can see how many parts have ready speakers.
 5. Each speaker taps **Enable playback**, permits browser audio, and waits until Ready. Use device volume and keep the page foregrounded. Speaker controls do not include transport or assignment.
 6. The conductor clicks **Start performance**. Browsers use the same server-provided start time; they preload assigned audio and schedule playback via Web Audio. Pause, stop, seek and volume changes are conductor-controlled. Late joiners load their assigned part and start at the current position.
@@ -24,10 +28,10 @@ For other devices on the same Wi-Fi, open http://<your-computer-LAN-IP>:3000, cr
 
 ## Architecture and limits
 
-- Node.js HTTP server, Server-Sent Events for room state, authenticated POST control commands. No database or dependencies.
+- Node.js HTTP server, Server-Sent Events for room state, authenticated POST control commands. No database or runtime npm dependencies. MIDI input uses bundled midi-file; the client uses FluidSynth WebAssembly and TimGM6mb General MIDI soundbank. See [MIDI third-party licenses](public/MIDI-LICENSES.txt).
 - Server-authoritative conductor role, room code, random session tokens, ready states and a scheduled common transport timestamp.
 - Client clock offset estimated from four HTTP round-trip samples and refreshed; Web Audio preloads the actual uploaded stem, schedules buffer playback, compensates reported output latency and attempts drift correction.
-- Prototype limit 40 speaker devices per room plus conductor, 8 stems, 12 MiB per stem, 48 MiB audio per room, 128 MiB retained audio globally. Audio lives only in server memory, never permanent storage; empty rooms expire after 30 minutes and a server restart clears everything. Invite codes grant access to join, so keep them private.
+- Prototype limit 40 speaker devices per room plus conductor, 8 parts, 12 MiB per stem, MIDI source ≤1 MiB and up to 10 minutes, MP4 input ≤64 MiB with resulting WAV ≤12 MiB, 48 MiB audio per room, 128 MiB retained audio globally. Audio lives only in server memory, never permanent storage; empty rooms expire after 30 minutes and a server restart clears everything. Invite codes grant access to join, so keep them private.
 - Host-only upload and controls; speaker downloads are restricted to assigned audio, authenticated by the room session token. This is not DRM; recipients who receive audio may be able to save it, so upload only authorized shareable material.
 - No accounts or durable profiles, no host handover (the first creator remains conductor). A browser refresh can restore the session; users must enable audio again. 
 - Room state uses SSE over HTTPS and no continuous audio streaming: each device downloads a single audio part, then plays it locally. Public hosting must support persistent connections.
@@ -37,7 +41,7 @@ For other devices on the same Wi-Fi, open http://<your-computer-LAN-IP>:3000, cr
 ```sh
 npm test
 ```
-Includes integration coverage for conductor permissions, two isolated rooms, 12 connected speaker assignments and a 40-seat capacity test, shared start timestamp, pause/reassignment, restricted uploads/file access, and deterministic synchronization calculations. The tests use **no audible music** and dummy non-audio payloads for upload authorization checks. Physical speaker calibration and valid audio-stem playback still require a real authorized set of recordings and a device/browser test.
+Includes integration coverage for conductor permissions, two isolated rooms, 12 connected speaker assignments and a 40-seat capacity test, shared start timestamp, pause/reassignment, restricted uploads/file access, and deterministic synchronization calculations. The tests use **no songs or audible music**, dummy non-audio upload bytes, and a two-channel isolated MIDI test fixture to check splitting, original timing and access controls. Physical speaker calibration and valid audio-stem playback still require a real authorized set of recordings and a device/browser test.
 
 ## Deployment
 

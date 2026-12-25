@@ -3,6 +3,7 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
+import {splitMidi} from './public/midi-import.js';
 
 const MAX_FILE=12*1024*1024, MAX_ROOM=48*1024*1024, MAX_TOTAL=128*1024*1024;
 const MAX_SPEAKERS=40, MAX_ROOMS=30, ROOM_TTL=30*60*1000;
@@ -92,6 +93,24 @@ const app=http.createServer(async (req,res)=>{
     if(member.role!=='conductor'&&member.assignment!==id)throw error(403,'This audio is not assigned to you.');
     res.writeHead(200,{'Content-Type':p.mime,'Content-Length':p.bytes.length,'Cache-Control':'private, no-store','X-Content-Type-Options':'nosniff'});return res.end(p.bytes);
    }
+   if(route==='upload-midi'&&method==='POST'){
+    requireHost(member,room);
+    if(room.transport.playing)throw error(409,'Stop playback before changing parts.');
+    if(uploadsInFlight>=4)throw error(429,'Please wait for current uploads to finish.');
+    const limit=1024*1024;
+    if(Number(req.headers['content-length'])>limit)throw error(413,'MIDI files must be under 1 MiB.');
+    let bytes;uploadsInFlight++;try{bytes=await body(req,limit)}finally{uploadsInFlight--}
+    if(!rooms.has(room.code)||room.transport.playing)throw error(409,'The room changed; try again.');
+    const slots=8-room.parts.filter(p=>!p.demo).length;
+    if(slots<1)throw error(409,'Remove a part first (maximum eight).');
+    let decoded;try{decoded=splitMidi(bytes,slots)}catch(e){throw error(400,e.message||'Invalid MIDI file.')}
+    const size=decoded.reduce((n,p)=>n+p.bytes.length,0);
+    if(room.bytes+size>MAX_ROOM||totalBytes+size>MAX_TOTAL)throw error(413,'Room or server audio memory limit reached.');
+    if(room.mode==='rehearsal')changeMode(room,'audio');
+    const imported=decoded.map((p,i)=>({id:randomUUID(),name:clean(p.name,32),color:PALETTE[room.parts.length+i],duration:p.duration,demo:false,format:'midi',volume:1,muted:false,bytes:Buffer.from(p.bytes),mime:'audio/midi'}));
+    room.parts.push(...imported);room.bytes+=size;totalBytes+=size;stopState(room);rebalance(room);notify(room);
+    return json(res,{parts:imported.map(trackView)},201);
+   }
    if(route==='upload'&&method==='POST'){
     requireHost(member,room);if(room.transport.playing)throw error(409,'Stop playback before changing parts.');
     if(room.parts.filter(p=>!p.demo).length>=8)throw error(400,'A maximum of eight parts is supported.');
@@ -158,8 +177,8 @@ const app=http.createServer(async (req,res)=>{
    throw error(404,'Unknown room endpoint.');
   }
   if(method==='GET'){
-   const files={'/':'index.html','/app.js':'app.js','/timing.js':'timing.js','/style.css':'style.css'};
-   const f=files[url.pathname];if(f){const ext=path.extname(f);const content=await readFile(path.join(staticDir,f));res.writeHead(200,{'Content-Type':{'.html':'text/html; charset=utf-8','.js':'text/javascript; charset=utf-8','.css':'text/css; charset=utf-8'}[ext],'Cache-Control':'no-cache','X-Content-Type-Options':'nosniff','Content-Security-Policy':"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; media-src 'self' blob:; object-src 'none'; base-uri 'none'"});return res.end(content)}
+   const files={'/':'index.html','/app.js':'app.js','/timing.js':'timing.js','/style.css':'style.css','/midi-render.js':'midi-render.js','/fluidsynth.js':'fluidsynth.js','/js-synthesizer.js':'js-synthesizer.js','/TimGM6mb.sf2':'TimGM6mb.sf2','/MIDI-LICENSES.txt':'MIDI-LICENSES.txt'};
+   const f=files[url.pathname];if(f){const ext=path.extname(f);const content=await readFile(path.join(staticDir,f));res.writeHead(200,{'Content-Type':{'.html':'text/html; charset=utf-8','.js':'text/javascript; charset=utf-8','.css':'text/css; charset=utf-8','.sf2':'application/octet-stream','.txt':'text/plain; charset=utf-8'}[ext],'Cache-Control':f==='TimGM6mb.sf2'||f==='fluidsynth.js'||f==='js-synthesizer.js'?'public, max-age=86400':'no-cache','X-Content-Type-Options':'nosniff','Content-Security-Policy':"default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; media-src 'self' blob:; object-src 'none'; base-uri 'none'"});return res.end(content)}
   }
   throw error(404,'Not found.');
  }catch(e){if(!res.headersSent)json(res,{error:e.status?e.message:'Server error.'},e.status||500);else res.end();if(!e.status)console.error(e)}
