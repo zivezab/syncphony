@@ -1,6 +1,8 @@
 import {test,after,before} from 'node:test';
 import assert from 'node:assert/strict';
 import {planPlayback,transportPosition} from '../public/timing.js';
+import {DEFAULT_LIGHT,updateLight,lightFrame,isLightActive} from '../public/concert-light.js';
+import {channelBalanceFactor} from '../public/studio.js';
 process.env.NODE_ENV='test';
 const {app}=await import('../server.mjs');
 let base;
@@ -117,4 +119,157 @@ test('MIDI soundbank and renderer are served, including WASM policy',async()=>{
   const r=await fetch(base+f);assert.equal(r.status,200);assert.ok((await r.arrayBuffer()).byteLength>0);
   assert.match(r.headers.get('content-security-policy'),/wasm-unsafe-eval/);
  }
+});
+
+
+test('concert lighting is conductor-controlled, room-local and safe to update during transport',async()=>{
+ const host=(await post('/api/rooms',{name:'Light host'})).data;
+ const a=(await post(root(host.code)+'/join',{name:'A'})).data;
+ const b=(await post(root(host.code)+'/join',{name:'B'})).data;
+ const other=(await post('/api/rooms',{name:'Different room'})).data;
+ const update=(u,d)=>post(root(host.code)+'/action',{op:'light',...d},u.token);
+ assert.deepEqual(host.state.light,DEFAULT_LIGHT);
+ assert.equal((await update(a,{enabled:true})).status,403);
+ assert.equal((await update(host,{enabled:true,effect:'wave',palette:'sunset',brightness:.8})).status,200);
+ const snapshots=await Promise.all([a,b].map(async u=>(await (await get(host.code,'state',u.token)).json()).light));
+ assert.deepEqual(snapshots[0],snapshots[1]);assert.equal(snapshots[0].effect,'wave');
+ assert.deepEqual((await (await get(other.code,'state',other.token)).json()).light,DEFAULT_LIGHT);
+ assert.equal((await update(host,{effect:'strobe'})).status,400);
+ assert.equal((await update(host,{palette:'custom',color:'invalid'})).status,400);
+ assert.deepEqual((await (await get(host.code,'state',a.token)).json()).light,snapshots[0]);
+ const closes=await Promise.all([a,b].map(connect));
+ try{
+  for(const u of [a,b])assert.equal((await post(root(host.code)+'/action',{op:'ready',assignment:u.state.members.find(m=>m.id===u.id).assignment,ready:true},u.token)).status,200);
+  assert.equal((await post(root(host.code)+'/action',{op:'play'},host.token)).status,200);
+  const before=(await (await get(host.code,'state',a.token)).json()).transport;
+  assert.equal((await update(host,{palette:'custom',color:'#22aaff',brightness:.35})).status,200);
+  const after=(await (await get(host.code,'state',b.token)).json());
+  assert.deepEqual(after.transport,before);
+  assert.equal(after.light.color,'#22aaff');
+ }finally{closes.forEach(f=>f())}
+});
+test('light frames share the music clock, respect individual dim and reduced motion',()=>{
+ const s=updateLight(DEFAULT_LIGHT,{enabled:true,effect:'wave',palette:'sunset'});
+ const t={at:12000,position:4,playing:true};
+ const pos=transportPosition(t,16000,120);
+ const a=lightFrame(s,pos,120,'#123456'),b=lightFrame(s,pos,120,'#abcdef');
+ assert.deepEqual(a,b);assert.notDeepEqual(a,lightFrame(s,pos+3,120));
+ assert.notDeepEqual(a,lightFrame(s,pos,120,'#123456',false,.2));
+ assert.deepEqual(lightFrame(s,1,120,'#123456',true),lightFrame(s,42,120,'#123456',true));
+ const byPart=updateLight(s,{palette:'section',effect:'steady'});
+ assert.notDeepEqual(lightFrame(byPart,pos,120,'#123456'),lightFrame(byPart,pos,120,'#abcdef'));
+ const args={settings:s,transport:t,serverNow:16000,duration:120,ready:true,connected:true};
+ assert.equal(isLightActive(args),true);
+ for(const patch of [{ready:false},{connected:false},{allowed:false},{serverNow:11999},{serverNow:200000},{transport:{...t,playing:false}},{settings:DEFAULT_LIGHT}])assert.equal(isLightActive({...args,...patch}),false);
+ assert.equal(updateLight(s,{brightness:2}).brightness,1);
+ assert.equal(updateLight(s,{brightness:-1}).brightness,.1);
+});
+
+test('DJ presets distribute different parts or share a single channel, including new joins',async()=>{
+ const c=(await post('/api/rooms',{name:'DJ'})).data;
+ const a=(await post(root(c.code)+'/join',{name:'A'})).data;
+ const b=(await post(root(c.code)+'/join',{name:'B'})).data;
+ const op=(u,d)=>post(root(c.code)+'/action',d,u.token);
+ assert.equal((await op(a,{op:'routing',mode:'unison',partId:'demo2'})).status,403);
+ assert.equal((await op(c,{op:'routing',mode:'unison',partId:'demo2'})).status,200);
+ const late=(await post(root(c.code)+'/join',{name:'Late'})).data;
+ let state=(await (await get(c.code,'state',c.token)).json());
+ assert.equal(state.routing.mode,'unison');
+ assert.ok(state.members.filter(m=>m.role==='speaker').every(m=>m.assignment==='demo2'));
+ assert.equal((await op(c,{op:'speaker',id:a.id,assignment:'demo0'})).status,409);
+ assert.equal((await op(c,{op:'routing',mode:'split'})).status,200);
+ state=await (await get(c.code,'state',late.token)).json();
+ assert.equal(new Set(state.members.filter(m=>m.role==='speaker').map(m=>m.assignment)).size,3);
+ assert.equal((await op(c,{op:'routing',mode:'bad'})).status,400);
+});
+
+test('PA mode stops music, restricts live signals and mute controls, and ends on conductor disconnect',async()=>{
+ const c=(await post('/api/rooms',{name:'PA host'})).data;
+ const a=(await post(root(c.code)+'/join',{name:'Listener'})).data;
+ const b=(await post(root(c.code)+'/join',{name:'Other listener'})).data;
+ const closeHost=await connect(c),closeA=await connect(a),closeB=await connect(b);
+ const act=(u,d)=>post(root(c.code)+'/action',d,u.token);
+ const sig=(u,d)=>post(root(c.code)+'/signal',d,u.token);
+ try{
+  assert.equal((await act(a,{op:'paStart'})).status,403);
+  let s=await (await get(c.code,'state',c.token)).json();
+  assert.equal((await act(a,{op:'ready',assignment:s.members.find(m=>m.id===a.id).assignment,ready:true})).status,200);
+  assert.equal((await act(c,{op:'play'})).status,200);
+  assert.equal((await act(c,{op:'paStart'})).status,200);
+  s=await (await get(c.code,'state',c.token)).json();
+  assert.equal(s.transport.playing,false);assert.equal(s.pa.active,true);
+  assert.equal((await act(c,{op:'play'})).status,409);
+  assert.equal((await act(a,{op:'paReady',version:s.pa.version,ready:true})).status,200);
+  const offer={to:a.id,version:s.pa.version,kind:'offer',callId:'test-call-0001',payload:{type:'offer',sdp:'v=0'}};
+  assert.equal((await sig(c,offer)).status,200);
+  assert.equal((await sig(c,{...offer,to:b.id})).status,403);
+  assert.equal((await sig(a,{...offer,to:b.id})).status,403);
+  assert.equal((await sig(a,{...offer,to:c.id,kind:'answer',payload:{type:'answer',sdp:'v=0'}})).status,200);
+  assert.equal((await act(a,{op:'paMute',muted:true})).status,403);
+  assert.equal((await act(c,{op:'paMute',muted:true})).status,200);
+  assert.equal((await act(c,{op:'paLevel',level:.2})).status,200);
+  s=await (await get(c.code,'state',a.token)).json();assert.equal(s.pa.muted,true);assert.equal(s.pa.level,.2);
+  closeHost();
+  for(let i=0;i<30;i++){s=await (await get(c.code,'state',a.token)).json();if(!s.pa.active)break;await new Promise(r=>setTimeout(r,20))}
+  assert.equal(s.pa.active,false);
+  assert.equal((await sig(a,{...offer,to:c.id})).status,409);
+ }finally{closeHost();closeA();closeB()}
+});
+
+test('original starter songs load as independent channels or a full ensemble mix',async()=>{
+ const c=(await post('/api/rooms',{name:'Sample host'})).data;
+ const a=(await post(root(c.code)+'/join',{name:'Speaker'})).data;
+ const act=(u,d)=>post(root(c.code)+'/action',d,u.token);
+ assert.equal(c.state.samples.length,3);
+ assert.equal((await act(a,{op:'sample',id:'snowlight'})).status,403);
+ assert.equal((await act(c,{op:'sample',id:'snowlight'})).status,200);
+ let s=await (await get(c.code,'state',c.token)).json();
+ assert.equal(s.parts.length,5);assert.equal(s.sampleId,'snowlight');assert.equal(s.bpm,112);
+ assert.ok(s.parts.every(p=>p.format==='midi'&&p.duration>30));
+ assert.equal((await act(c,{op:'routing',mode:'unison'})).status,200);
+ s=await (await get(c.code,'state',c.token)).json();
+ assert.equal(s.parts.length,1);assert.equal(s.parts[0].name,'Full ensemble mix');assert.equal(s.members.find(m=>m.id===a.id).assignment,s.parts[0].id);
+ assert.equal((await act(c,{op:'sample',id:'winter-lanterns'})).status,200);
+ assert.equal((await act(c,{op:'routing',mode:'split'})).status,200);
+ s=await (await get(c.code,'state',c.token)).json();assert.equal(s.parts.length,4);assert.equal(s.bpm,86);
+ assert.equal((await act(c,{op:'sample',id:'missing'})).status,404);
+ assert.equal((await (await get(c.code,'state',c.token)).json()).sampleId,'winter-lanterns');
+});
+
+test('compatibility relay accepts silence-only microphone frames from conductor and sends timed events to ready listeners',async()=>{
+ const c=(await post('/api/rooms',{name:'Relay host'})).data;
+ const a=(await post(root(c.code)+'/join',{name:'Listener'})).data;
+ const close=await connect(c),controller=new AbortController();
+ const response=await fetch(base+root(c.code)+'/events?token='+a.token,{signal:controller.signal});
+ const reader=response.body.getReader();await reader.read();
+ try{
+  assert.equal((await post(root(c.code)+'/action',{op:'paStart',connection:'relay'},c.token)).status,200);
+  let s=await (await get(c.code,'state',c.token)).json();assert.equal(s.pa.connection,'relay');
+  assert.equal((await post(root(c.code)+'/action',{op:'paReady',version:s.pa.version,ready:true},a.token)).status,200);
+  const frame=token=>fetch(base+root(c.code)+'/pa-audio',{method:'POST',headers:{Authorization:'Bearer '+token,'X-PA-Version':String(s.pa.version),'Content-Type':'application/octet-stream'},body:Buffer.alloc(3200)});
+  assert.equal((await frame(a.token)).status,403);assert.equal((await frame(c.token)).status,200);
+  let message='';
+  for(let i=0;i<6&&!message.includes('event: pa-audio');i++)message+=new TextDecoder().decode((await reader.read()).value);
+  const match=message.match(/event: pa-audio\ndata: (.+)\n/);assert.ok(match);
+  const audio=JSON.parse(match[1]);assert.equal(audio.version,s.pa.version);assert.ok(audio.at>=Date.now());assert.equal(Buffer.from(audio.pcm,'base64').length,3200);
+  assert.equal((await post(root(c.code)+'/action',{op:'paStop'},c.token)).status,200);
+  assert.equal((await frame(c.token)).status,409);
+ }finally{close();controller.abort()}
+});
+
+test('in-app volume changes update auto-balance without reassigning channels',async()=>{
+ const c=(await post('/api/rooms',{name:'Balance host'})).data;
+ const a=(await post(root(c.code)+'/join',{name:'A'})).data;
+ const b=(await post(root(c.code)+'/join',{name:'B'})).data;
+ const act=(u,d)=>post(root(c.code)+'/action',d,u.token);
+ assert.equal((await act(c,{op:'routing',mode:'unison',partId:'demo1'})).status,200);
+ assert.equal((await act(a,{op:'balance',enabled:true})).status,403);
+ assert.equal((await act(c,{op:'balance',enabled:true})).status,200);
+ assert.equal((await act(a,{op:'localVolume',value:.4})).status,200);
+ const s=await (await get(c.code,'state',c.token)).json();
+ assert.equal(s.balance,true);assert.equal(s.members.find(m=>m.id===a.id).localVolume,.4);
+ assert.equal(s.members.find(m=>m.id===a.id).assignment,'demo1');assert.equal(s.members.find(m=>m.id===b.id).assignment,'demo1');
+ const ready=s.members.map(m=>({...m,ready:true,connected:true}));
+ assert.ok(Math.abs(channelBalanceFactor(ready,'demo1',a.id,.4)-1/1.4)<.00001);
+ assert.equal(channelBalanceFactor(ready,'demo1',a.id,0),1);
 });
