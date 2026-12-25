@@ -25,10 +25,13 @@ test('room ownership, 12 speakers, balanced assignment and synchronized transpor
   assert.equal((await post(root(c.code)+'/action',{op:'play'},people[0].token)).status,403);
   assert.equal((await post(root(c.code)+'/action',{op:'play'},c.token)).status,409);
   for(const p of people){const m=s.members.find(m=>m.id===p.id);assert.equal((await post(root(c.code)+'/action',{op:'ready',assignment:m.assignment,ready:true},p.token)).status,200)}
+  const startRequestAt=Date.now();
   assert.equal((await post(root(c.code)+'/action',{op:'play'},c.token)).status,200);
   const snapshots=await Promise.all(people.map(async p=>(await (await get(c.code,'state',p.token)).json()).transport));
   assert.ok(snapshots.every(t=>t.playing&&t.at===snapshots[0].at&&t.version===snapshots[0].version));
-  assert.ok(snapshots[0].at>Date.now());
+  // The start is scheduled in the future relative to the request, not to the
+  // time all 12 follow-up HTTP responses finish on a heavily loaded machine.
+  assert.ok(snapshots[0].at>=startRequestAt+2000);
   const late=(await post(root(c.code)+'/join',{name:'Late speaker'})).data;assert.equal(late.state.transport.at,snapshots[0].at);
   assert.equal((await post(root(c.code)+'/action',{op:'speaker',id:people[0].id,assignment:'demo2'},c.token)).status,409);
   assert.equal((await post(root(c.code)+'/action',{op:'pause'},c.token)).status,200);
